@@ -246,10 +246,11 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
     assert "_head_weight_f32" not in dict(backend.named_buffers(recurse=False))
     assert "_head_weight_f32" not in dict(backend.named_parameters(recurse=False))
     pointer = captured.data_ptr()
+    packed = backend._key_gate_weight
+    assert packed is not None and not packed.requires_grad
     assert source.k_norm.weight.dtype == source.k_norm.bias.dtype == torch.float32
 
-    # Only the head projection needs a derived copy. Exercise both ordinary
-    # writes and storage replacement while retaining its graph-owned address.
+    # Exercise source replacement while keeping the graph-owned buffers.
     for value in (1.0, 2.0):
         with torch.no_grad():
             parameters = (
@@ -276,6 +277,9 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
         torch.testing.assert_close(backend._head_weight_f32, source.wk_weights_proj.weight[source.head_dim :].float())
         assert backend._head_weight_f32 is captured
         assert captured.data_ptr() == pointer
+        assert backend._key_gate_weight is packed
+        torch.testing.assert_close(packed[: source.head_dim], source.wk_weights_proj.weight[: source.head_dim])
+        torch.testing.assert_close(packed[source.head_dim :], source.index_kpool_compress_gate)
         assert not any(
             hasattr(backend, name) for name in ("_key_weight", "_gate_weight", "_norm_weight_f32", "_norm_bias_f32")
         )
@@ -310,9 +314,11 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
     monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: hardware)
     init = MagicMock()
     monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
-    Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    monkeypatch.setattr(backend_module.vllm_envs, "VLLM_BATCH_INVARIANT", False)
+    backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
     init.assert_called_once_with()
-    hardware.supports.assert_not_called()
+    hardware.supports.assert_called_once_with(backend_module.HardwareCapability.GLM_KEYPOOL_TRITON_DECODE)
+    assert backend._pack_key_gate_for_decode is (device == AscendDeviceType.A5)
 
 
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
