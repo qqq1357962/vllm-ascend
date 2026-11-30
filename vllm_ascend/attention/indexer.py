@@ -31,6 +31,8 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend import envs
+from vllm_ascend.attention.pivot_indexer import build_prefill_geometry, pivot_topk_selector
 from vllm_ascend.attention.context_parallel.common_cp import (
     build_pcp_ordered_slot_mapping,
     get_cp_max_num_reqs,
@@ -223,6 +225,10 @@ class AscendSFAIndexerMetadata:
     # The PCP cache-write gather splits the local prefill region on this
     # independently computed decode-token count.
     num_decode_tokens: int = 0
+    # PIVOT geometry：请求级 decode 计数、每请求组大小与 prefill 尾部几何。
+    num_decodes: int = 0
+    pivot_decode_g: int | None = None
+    pivot_prefill: Any | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
     # Optional selection supplied by the owning attention implementation.
@@ -1845,9 +1851,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        if is_pcp_sharded or self.use_dcp:
-            # PCP's gather and native DCP's fused store need the decode boundary.
-            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
+        num_decodes = 0
+        pivot_decode_g = None
+        pivot_prefill = None
+        if is_pcp_sharded or self.use_dcp or envs.VLLM_ASCEND_ENABLE_PIVOT:
+            # PCP's gather and native DCP's fused store need the decode boundary;
+            # PIVOT additionally needs the request-level split for its geometry.
+            num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
@@ -1855,6 +1865,16 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
                 ),
             )
+
+        if envs.VLLM_ASCEND_ENABLE_PIVOT:
+            # 本步几何按层共享：decode 组大小跟随 MTP 阈值，prefill 尾部按块表切组。
+            if envs.VLLM_ASCEND_ENABLE_PIVOT_DECODE and num_decodes > 0:
+                pivot_decode_g = self.decode_threshold
+            if (
+                envs.VLLM_ASCEND_PIVOT_PREFILL_GROUP_SIZE > 0
+                and common_attn_metadata.num_actual_tokens > num_decode_tokens
+            ):
+                pivot_prefill = build_prefill_geometry(cum_query_lens, seq_lens, block_table, num_decode_tokens)
 
         metadata = AscendSFAIndexerMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -1876,6 +1896,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             actual_seq_lengths_query=actual_seq_lengths_query,
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
+            num_decodes=num_decodes,
+            pivot_decode_g=pivot_decode_g,
+            pivot_prefill=pivot_prefill,
+            # Optional override; None (PIVOT off, sharded DCP, gather batch, or PCP sharded
+            # prefill) keeps the native path.
+            topk_selector=(
+                pivot_topk_selector
+                if envs.VLLM_ASCEND_ENABLE_PIVOT
+                and not self.use_sharded_dcp
+                and kv_gather_block_ids is None
+                and not is_pcp_sharded
+                else None
+            ),
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
             qli_dcp_args=qli_dcp_args,

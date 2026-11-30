@@ -90,6 +90,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Master switch for PIVOT. Off preserves the native indexer path.
+    "VLLM_ASCEND_ENABLE_PIVOT": lambda: bool(int(os.getenv("VLLM_ASCEND_ENABLE_PIVOT", "0"))),
+    # Reuse shares 2048 indices; Refine re-scores 4096 candidates per query.
+    "VLLM_ASCEND_PIVOT_MODE": lambda: os.getenv("VLLM_ASCEND_PIVOT_MODE", "refine"),
+    # Decode grouping follows MTP metadata. Requires the master switch.
+    "VLLM_ASCEND_ENABLE_PIVOT_DECODE": lambda: bool(int(os.getenv("VLLM_ASCEND_ENABLE_PIVOT_DECODE", "1"))),
+    # Prefill positional group size; 0 disables prefill PIVOT (default).
+    "VLLM_ASCEND_PIVOT_PREFILL_GROUP_SIZE": lambda: int(os.getenv("VLLM_ASCEND_PIVOT_PREFILL_GROUP_SIZE", "0")),
 }
 
 # end-env-vars-definition
